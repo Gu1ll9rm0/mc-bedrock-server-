@@ -1,0 +1,189 @@
+# --- 1. NÚCLEO, SEGURIDAD Y ESTILOS ---
+import os, subprocess, threading, time, requests, zipfile, shutil, re
+
+try:
+    import gradio as gr
+except ImportError:
+    os.system('pip install -q "gradio>=4.0.0" requests')
+    import gradio as gr
+
+# --- DATOS DE ACCESO ---
+USUARIO_ADMIN = "admin"
+PASSWORD_ADMIN = "12345" 
+
+# --- RUTAS DE SISTEMA ---
+IS_COLAB = os.path.exists("/content")
+BASE_PATH = "/content" if IS_COLAB else os.getcwd()
+SERVER_DIR = os.path.join(BASE_PATH, "minecraft_server")
+PLAYIT_PATH = os.path.join(BASE_PATH, "playit")
+PROPERTIES_FILE = os.path.join(SERVER_DIR, "server.properties")
+PLAYIT_LOG = os.path.join(BASE_PATH, "playit_log.txt")
+
+# Estilo CSS para las ventanas con Scroll (No estira la página)
+css = """
+.console-box {
+    background-color: #000000 !important;
+    border: 2px solid #444 !important;
+    border-radius: 8px !important;
+    height: 350px !important; 
+    overflow-y: auto !important; 
+    padding: 10px !important;
+    font-family: 'Courier New', Courier, monospace !important;
+    font-size: 13px !important;
+}
+"""
+
+# Preparación inicial
+os.system(f"touch {PLAYIT_LOG}")
+if not os.path.exists(os.path.join(BASE_PATH, "playit.toml")):
+    os.system(f"touch {BASE_PATH}/playit.toml")
+
+# Memoria de procesos y logs
+proc_mc = None
+logs_mc, logs_pl = [], []
+
+# --- 2. FUNCIONES DE LÓGICA Y CONTROL ---
+
+def leer_consola_mc(proceso):
+    for linea in iter(proceso.stdout.readline, b''):
+        texto = linea.decode("utf-8")
+        texto = re.sub(r'\x1b\[[0-9;]*[mK]', '', texto)
+        logs_mc.append(texto + "<br>")
+        if len(logs_mc) > 100: logs_mc.pop(0)
+
+def leer_log_playit():
+    while True:
+        if os.path.exists(PLAYIT_LOG):
+            with open(PLAYIT_LOG, "r") as f:
+                lineas = f.readlines()
+                for linea in lineas[-50:]:
+                    texto = re.sub(r'\x1b\[[0-9;]*[mK]', '', linea)
+                    texto = re.sub(r'(https?://\S+)', r'<a href="\1" target="_blank" style="color: #00ff00; font-weight: bold; background: #004400; padding: 2px;">\1</a>', texto)
+                    if (texto + "<br>") not in logs_pl:
+                        logs_pl.append(texto + "<br>")
+        time.sleep(2)
+
+def enviar_comando(comando):
+    global proc_mc
+    if proc_mc and proc_mc.poll() is None:
+        try:
+            proc_mc.stdin.write((comando + "\n").encode())
+            proc_mc.stdin.flush()
+            return f"✅ Comando '{comando}' enviado.", ""
+        except: return "❌ Error al enviar.", comando
+    return "⚠️ Servidor apagado.", comando
+
+def detener_mc():
+    global proc_mc
+    if proc_mc and proc_mc.poll() is None:
+        enviar_comando("stop")
+        time.sleep(3)
+        os.system("pkill -9 bedrock_server")
+        return "🔴 Servidor Detenido"
+    return "⚠️ Ya está apagado"
+
+def iniciar_mc():
+    global proc_mc
+    os.system("pkill -9 bedrock_server")
+    proc_mc = subprocess.Popen(f"cd {SERVER_DIR} && LD_LIBRARY_PATH=. ./bedrock_server", 
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True)
+    threading.Thread(target=leer_consola_mc, args=(proc_mc,), daemon=True).start()
+    return "🎮 Minecraft en marcha..."
+
+def iniciar_pl():
+    os.system("pkill -9 playit")
+    # Borramos config vieja para evitar el error de Auth
+    if os.path.exists(os.path.join(BASE_PATH, "playit.toml")):
+        os.remove(os.path.join(BASE_PATH, "playit.toml"))
+    time.sleep(1)
+    os.system(f"chmod +x {PLAYIT_PATH}")
+    subprocess.Popen(f"{PLAYIT_PATH} > {PLAYIT_LOG} 2>&1", shell=True, cwd=BASE_PATH)
+    return "🌐 Playit iniciado (Reset de identidad aplicado)..."
+
+def instalar_contenido_manual(file, destino_tipo):
+    if not file: return "❌ No hay archivo."
+    rutas = {
+        "Mundo (.mcworld/Folder)": os.path.join(SERVER_DIR, "worlds"),
+        "Texturas (Resource Packs)": os.path.join(SERVER_DIR, "resource_packs"),
+        "Addons (Behavior Packs)": os.path.join(SERVER_DIR, "behavior_packs"),
+        "Plugins": os.path.join(SERVER_DIR, "plugins"),
+        "Raíz del Servidor": SERVER_DIR
+    }
+    dest_final = rutas.get(destino_tipo, SERVER_DIR)
+    os.makedirs(dest_final, exist_ok=True)
+    try:
+        if file.name.lower().endswith((".zip", ".mcworld", ".mcpack", ".addon")):
+            with zipfile.ZipFile(file.name, 'r') as z:
+                z.extractall(dest_final)
+        else:
+            shutil.copy(file.name, os.path.join(dest_final, os.path.basename(file.name)))
+        return f"✅ Instalado en {destino_tipo}."
+    except Exception as e: return f"❌ Error: {str(e)}"
+
+def actualizar_vistas():
+    return "".join(logs_mc), "".join(logs_pl)
+
+threading.Thread(target=leer_log_playit, daemon=True).start()
+
+# --- 3. INTERFAZ GRÁFICA ---
+
+with gr.Blocks(title="Bedrock Manager PRO v2", theme=gr.themes.Soft(), css=css) as demo:
+    gr.Markdown("# 🛡️ Panel Maestro: Minecraft + Playit")
+    
+    with gr.Tabs():
+        # TAB 1: CONTROL
+        with gr.TabItem("🚀 Control Central"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    btn_start_mc = gr.Button("▶️ Iniciar Server", variant="primary")
+                    with gr.Row():
+                        btn_stop_mc = gr.Button("🛑 Detener", variant="stop")
+                        btn_re_mc = gr.Button("🔄 Reiniciar", variant="secondary")
+                    gr.Markdown("---")
+                    btn_start_pl = gr.Button("🌐 Iniciar/Reset Túnel")
+                    status_main = gr.Textbox(label="Estado", value="Listo")
+                
+                with gr.Column(scale=2):
+                    gr.Markdown("### 🟢 Consola Minecraft")
+                    c_mc = gr.HTML(elem_classes=["console-box"])
+                    with gr.Row():
+                        in_cmd = gr.Textbox(placeholder="Comando...", show_label=False, scale=4)
+                        btn_send = gr.Button("Enviar", scale=1)
+
+            gr.Markdown("---")
+            with gr.Row():
+                with gr.Column():
+                    gr.Markdown("### 🌐 Consola Playit (Scroll Activado)")
+                    c_pl = gr.HTML(elem_classes=["console-box"])
+            
+            # Eventos
+            btn_start_mc.click(iniciar_mc, outputs=[status_main])
+            btn_stop_mc.click(detener_mc, outputs=[status_main])
+            btn_re_mc.click(lambda: [detener_mc(), time.sleep(2), iniciar_mc()][2], outputs=[status_main])
+            btn_start_pl.click(iniciar_pl, outputs=[status_main])
+            btn_send.click(enviar_comando, inputs=[in_cmd], outputs=[status_main, in_cmd])
+            in_cmd.submit(enviar_comando, inputs=[in_cmd], outputs=[status_main, in_cmd])
+
+        # TAB 2: CARGA
+        with gr.TabItem("📦 Contenido y Plugins"):
+            file_input = gr.File(label="Archivo")
+            selector_dest = gr.Dropdown(
+                choices=["Mundo (.mcworld/Folder)", "Texturas (Resource Packs)", "Addons (Behavior Packs)", "Plugins", "Raíz del Servidor"],
+                label="Destino", value="Texturas (Resource Packs)"
+            )
+            btn_inst = gr.Button("🚀 Instalar", variant="primary")
+            out_inst = gr.Textbox(label="Resultado")
+            btn_inst.click(instalar_contenido_manual, inputs=[file_input, selector_dest], outputs=[out_inst])
+
+        # TAB 3: CONFIG
+        with gr.TabItem("⚙️ Configuración"):
+            prop_editor = gr.Code(label="server.properties", language="yaml", lines=15)
+            btn_load_p = gr.Button("📂 Cargar")
+            btn_save_p = gr.Button("💾 Guardar", variant="primary")
+            btn_load_p.click(lambda: open(PROPERTIES_FILE).read() if os.path.exists(PROPERTIES_FILE) else "Inicia el server", outputs=[prop_editor])
+            btn_save_p.click(lambda x: open(PROPERTIES_FILE, "w").write(x), inputs=[prop_editor])
+
+    timer = gr.Timer(2)
+    timer.tick(actualizar_vistas, outputs=[c_mc, c_pl])
+
+demo.launch(share=True, auth=(USUARIO_ADMIN, PASSWORD_ADMIN))
